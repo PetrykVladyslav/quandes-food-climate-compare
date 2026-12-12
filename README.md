@@ -111,21 +111,3 @@ Erwartete Referenzwerte mit den Originaldateien (AGRIBALYSE-Datei „…31-detai
 | Rinderhackfleisch | 35,72 (steak haché) / 17,53 (Zubereitung) | 9,2 |
 | Rote Linsen, getrocknet | 0,58 | 1,2 |
 | Passata | 0,82 (beide Einträge identisch) | 1,6 / 1,8 / 1,9 (Karton / Dose / Glas) |
-
-**Checkliste zur Prüfung vor der Abgabe:**
-
-1. **Automatisierte Tests ausführen:**
-   * Mit künstlichen Daten: `pytest`
-   * Mit den tatsächlichen Originaldateien: `AGB_FILE=data/agribalyse-….csv IFEU_FILE=data/ifeu_….pdf pytest` (ohne diese Dateien kann die Kompatibilität mit dem konkreten Datenexport nicht bestätigt werden).
-2. **Produktzuordnungen kontrollieren:** Für jede Zuordnung den exakten Produktnamen in der Quelldatei gegenprüfen.
-3. **Stichprobe AGRIBALYSE:** In der Datei alle sechs Stufenwerte einer Zeile (z. B. Code AGB `20535`) von Hand addieren und mit der Ausgabe des Skripts vergleichen; zusätzlich auf https://agribalyse.ademe.fr/app/aliments/6260 den Wert „Changement climatique“ ansehen.
-4. **ifeu-Vollständigkeit & PDF-Zeilen prüfen:** Das Programm warnt, wenn nicht genau **188** Zeilen erkannt werden (laut Studie wurden 188 Lebensmittel bilanziert). Jede erkannte Zeile im Original-PDF gegenprüfen – insbesondere umbrochene Zeilen, Tabellenwechsel sowie Tabelle 1 (S. 9, Nr. 46), Tabelle 1 (S. 10, Nr. 77–79) und Tabelle 3 (S. 13, Nr. 16).
-5. **Metadaten & Version belegen:** Einheiten, Systemgrenze, Bezugsjahr und Lizenz anhand der Primärdokumente manuell verifizieren. Insbesondere prüfen, ob die heruntergeladene AGRIBALYSE-Datei tatsächlich **Version 3.2** ist – ein Dateiname allein (z. B. „…31…“) beweist die Version nicht.
-
-## Grenzen und Lizenzhinweise
-
-* Beide Quellen unterscheiden sich in Markt (Frankreich / Deutschland), Bezugsjahr und Methodik; die Werte sind nur bedingt direkt vergleichbar.
-* Das Programm kann Bezugsjahr, Systemgrenze und Lizenz nicht aus jeder AGRIBALYSE-Datei zuverlässig ableiten – diese Metadaten müssen in der Quelldokumentation geprüft werden.
-* **AGRIBALYSE:** Bezugsjahr der Daten je Produkt in der Datei nicht enthalten; Lizenz: Licence Ouverte 2.0 (laut Datensatz „AGRIBALYSE – Synthèse“ auf data.gouv.fr, für „Détail par étape“ separat prüfen).
-* **ifeu:** Lizenz im PDF nicht angegeben; Werte sind auf eine Nachkommastelle gerundet.
-* **Veröffentlichung (z. B. GitHub):** Vor dem Hochladen von Quelldateien muss die jeweilige Lizenz geprüft werden. Im Zweifel nur den eigenen Code veröffentlichen und auf die Originaldateien verlinken.
