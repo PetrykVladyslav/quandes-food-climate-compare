@@ -5,7 +5,9 @@ Kleines Python-Programm für die Probeaufgabe (Quandes Food): Es liest die Klima
 passierte Tomaten (Passata) direkt aus zwei lokalen Dateien und gibt eine Vergleichstabelle aus:
 
 1. **AGRIBALYSE** (ADEME), Datei „Détail par étape“ (CSV, TSV oder Excel)
+   Link: https://data.ademe.fr/datasets/agribalyse-31-detail-par-etape
 2. **ifeu 2020**, „Ökologische Fußabdrücke von Lebensmitteln und Gerichten in Deutschland“ (PDF; alternativ eigene CSV/TSV/Excel-Datei)
+   Link:https://www.umweltbundesamt.de/system/files/medien/6232/dokumente/ifeu_2020_oekologische-fussabdruecke-von-lebensmitteln.pdf
 
 Es werden **keine Werte erfunden**: Was nicht (eindeutig) gefunden wird, erscheint als `n. v.`
 mit einer Meldung unter der Tabelle.
