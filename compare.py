@@ -1,13 +1,5 @@
 #!/usr/bin/env python3
-"""Vergleich der Klimawerte (kg CO2e/kg) aus AGRIBALYSE und ifeu 2020.
-
-Aufruf:
-    python compare.py --agribalyse data/agribalyse-31-detail-par-etape.csv \
-                      --ifeu data/ifeu_2020_oekologische-fussabdruecke-von-lebensmitteln.pdf
-
-Alle Werte stammen ausschließlich aus den Dateien. Wird ein Produkt nicht
-(eindeutig) gefunden, steht in der Tabelle "n. v." und darunter eine Meldung.
-"""
+"""Vergleich der Klimawerte (kg CO2e/kg) aus AGRIBALYSE und ifeu 2020."""
 from __future__ import annotations
 
 import argparse
@@ -19,155 +11,150 @@ from pathlib import Path
 import pandas as pd
 
 from loaders import load_agribalyse, load_ifeu
-from products import PRODUCTS, Candidate, Product
+from products import PRODUCTS, Candidate
 
 NA_TEXT = "n. v."
 
 
 @dataclass
 class Match:
-    """Ergebnis der Suche nach einem Eintrag."""
-
     row: pd.Series | None
-    message: str = ""     # Hinweis/Fehlermeldung für den Benutzer
+    message: str = ""
 
 
 def _full_match(patterns: tuple[str, ...], text: str) -> bool:
-    return any(re.fullmatch(p, text) for p in patterns)
+    return any(re.fullmatch(pattern, text or "") for pattern in patterns)
 
 
 def find_agribalyse(df: pd.DataFrame, cand: Candidate) -> Match:
-    """Eintrag in AGRIBALYSE suchen: erst über den Code AGB, sonst über den Namen.
-
-    Der Code wird nur akzeptiert, wenn auch der Name (FR oder EN) zum Muster
-    passt - so fällt auf, wenn eine andere Dateiversion andere Codes nutzt.
-    """
+    required = {"agb_code", "name_fr_norm", "name_en_norm"}
+    if not required.issubset(df.columns):
+        return Match(None, f"interne Datenstruktur unvollständig: {sorted(required - set(df.columns))}")
     if cand.code is not None:
-        hit = df[df["agb_code"] == cand.code]
+        hit = df[df["agb_code"].astype(str) == cand.code]
         if len(hit) == 1:
-            r = hit.iloc[0]
-            if _full_match(cand.patterns, r["name_fr_norm"]) or _full_match(cand.patterns, r["name_en_norm"]):
-                return Match(r)
-    # Fallback: Namenssuche in der französischen UND englischen Bezeichnung
-    mask = df["name_fr_norm"].map(lambda t: _full_match(cand.patterns, t)) | \
-           df["name_en_norm"].map(lambda t: _full_match(cand.patterns, t))
+            row = hit.iloc[0]
+            if _full_match(cand.patterns, row["name_fr_norm"]) or _full_match(cand.patterns, row["name_en_norm"]):
+                return Match(row)
+    mask = df["name_fr_norm"].map(lambda value: _full_match(cand.patterns, value)) | \
+           df["name_en_norm"].map(lambda value: _full_match(cand.patterns, value))
     hits = df[mask]
     if len(hits) == 1:
         return Match(hits.iloc[0], "per Namen gefunden (Code AGB passte nicht)")
     if len(hits) == 0:
         return Match(None, "kein Eintrag mit passendem Namen/Code gefunden")
-    return Match(None, f"mehrdeutig: {len(hits)} Treffer ({', '.join(hits['agb_code'])}) - bitte Muster präzisieren")
+    codes = ", ".join(hits["agb_code"].astype(str).tolist())
+    return Match(None, f"mehrdeutig: {len(hits)} Treffer ({codes}) - Muster präzisieren")
 
 
 def find_ifeu(df: pd.DataFrame, cand: Candidate) -> Match:
-    """Eintrag in der ifeu-Tabelle über den normalisierten Namen suchen."""
-    hits = df[df["name_norm"].map(lambda t: _full_match(cand.patterns, t))]
+    if not {"name_norm", "kg_co2e_pro_kg"}.issubset(df.columns):
+        return Match(None, "interne ifeu-Datenstruktur unvollständig")
+    hits = df[df["name_norm"].map(lambda value: _full_match(cand.patterns, value))]
     if len(hits) == 1:
         return Match(hits.iloc[0])
     if len(hits) == 0:
         return Match(None, "kein Eintrag mit passendem Namen gefunden")
-    return Match(None, f"mehrdeutig: {len(hits)} Treffer - bitte Muster präzisieren")
+    return Match(None, f"mehrdeutig: {len(hits)} Treffer - Muster präzisieren")
 
 
 def build_table(agb: pd.DataFrame, ifeu: pd.DataFrame, products=PRODUCTS) -> tuple[pd.DataFrame, list[str]]:
-    """Vergleichstabelle (eine Zeile je Kombination) und Liste der Meldungen bauen."""
     rows: list[dict] = []
     notes: list[str] = []
-    for p in products:
-        n = max(len(p.agribalyse), len(p.ifeu))
-        for i in range(n):
-            ac = p.agribalyse[i] if i < len(p.agribalyse) else None
-            ic = p.ifeu[i] if i < len(p.ifeu) else None
+    for product in products:
+        count = max(len(product.agribalyse), len(product.ifeu))
+        for index in range(count):
+            ac = product.agribalyse[index] if index < len(product.agribalyse) else None
+            ic = product.ifeu[index] if index < len(product.ifeu) else None
             am = find_agribalyse(agb, ac) if ac else None
             im = find_ifeu(ifeu, ic) if ic else None
-
             row = {
-                "Produkt": p.label_de if i == 0 else f"  ({p.label_de}, Variante {i + 1})",
-                "AGRIBALYSE-Eintrag": (am.row["name_fr"] if am.row is not None else NA_TEXT) if am else "–",
+                "Produkt": product.label_de if index == 0 else f"  ({product.label_de}, Variante {index + 1})",
+                "AGRIBALYSE-Eintrag": (am.row["name_fr"] if am and am.row is not None else NA_TEXT) if am else "–",
                 "AGRIBALYSE kg CO2e/kg": am.row["co2_gesamt"] if am and am.row is not None else float("nan"),
                 "AGRIBALYSE ohne Konsum": am.row["co2_ohne_konsum"] if am and am.row is not None else float("nan"),
-                "ifeu-Eintrag": (im.row["name"] if im.row is not None else NA_TEXT) if im else "–",
+                "ifeu-Eintrag": (im.row["name"] if im and im.row is not None else NA_TEXT) if im else "–",
                 "ifeu kg CO2e/kg": im.row["kg_co2e_pro_kg"] if im and im.row is not None else float("nan"),
                 "Zuordnung AGRIBALYSE": ac.match if ac else "-",
                 "Zuordnung ifeu": ic.match if ic else "-",
             }
             rows.append(row)
-
-            # Meldungen sammeln (fehlende Produkte, Hinweise zur Zuordnung)
-            for quelle, cand, m in (("AGRIBALYSE", ac, am), ("ifeu", ic, im)):
-                if cand is None:
+            for source, candidate, match in (("AGRIBALYSE", ac, am), ("ifeu", ic, im)):
+                if candidate is None:
                     continue
-                if m.row is None:
-                    notes.append(f"[{p.label_de}] {quelle}: NICHT GEFUNDEN - {m.message}")
-                else:
-                    if m.message:
-                        notes.append(f"[{p.label_de}] {quelle}: {m.message}")
-                    if pd.isna(row["AGRIBALYSE kg CO2e/kg"] if quelle == "AGRIBALYSE" else row["ifeu kg CO2e/kg"]):
-                        notes.append(f"[{p.label_de}] {quelle}: Eintrag gefunden, aber Wert fehlt/ungültig")
-                    if cand.note:
-                        notes.append(f"[{p.label_de}] {quelle}: {cand.note}")
+                if match is None or match.row is None:
+                    message = match.message if match else "kein Suchkandidat definiert"
+                    notes.append(f"[{product.label_de}] {source}: NICHT GEFUNDEN - {message}")
+                    continue
+                if match.message:
+                    notes.append(f"[{product.label_de}] {source}: {match.message}")
+                value_column = "AGRIBALYSE kg CO2e/kg" if source == "AGRIBALYSE" else "ifeu kg CO2e/kg"
+                if pd.isna(row[value_column]):
+                    notes.append(f"[{product.label_de}] {source}: Eintrag gefunden, aber Wert fehlt/ungültig")
+                if candidate.note:
+                    notes.append(f"[{product.label_de}] {source}: {candidate.note}")
     return pd.DataFrame(rows), notes
 
 
 def format_for_print(table: pd.DataFrame) -> str:
-    """Tabelle lesbar ausgeben: AGRIBALYSE 2 Nachkommastellen, ifeu 1 (wie veröffentlicht)."""
     shown = table.copy()
-    for col, nd in (("AGRIBALYSE kg CO2e/kg", 2), ("AGRIBALYSE ohne Konsum", 2), ("ifeu kg CO2e/kg", 1)):
-        shown[col] = shown[col].map(lambda v, nd=nd: NA_TEXT if pd.isna(v) else f"{v:.{nd}f}")
-    # Zeilen ohne Kandidaten (z. B. Variante 2 nur in einer Quelle) mit "–" statt "n. v." anzeigen
-    for entry, cols in (("AGRIBALYSE-Eintrag", ("AGRIBALYSE kg CO2e/kg", "AGRIBALYSE ohne Konsum")),
-                        ("ifeu-Eintrag", ("ifeu kg CO2e/kg",))):
-        shown.loc[shown[entry] == "–", list(cols)] = "–"
+    for column, decimals in (("AGRIBALYSE kg CO2e/kg", 2),
+                             ("AGRIBALYSE ohne Konsum", 2),
+                             ("ifeu kg CO2e/kg", 1)):
+        shown[column] = shown[column].map(
+            lambda value, nd=decimals: NA_TEXT if pd.isna(value) else f"{value:.{nd}f}"
+        )
+    for entry, columns in (
+        ("AGRIBALYSE-Eintrag", ("AGRIBALYSE kg CO2e/kg", "AGRIBALYSE ohne Konsum")),
+        ("ifeu-Eintrag", ("ifeu kg CO2e/kg",)),
+    ):
+        shown.loc[shown[entry] == "–", list(columns)] = "–"
     return shown.to_string(index=False)
 
 
 def _find_default(folder: Path, patterns: tuple[str, ...]) -> Path | None:
+    found: list[Path] = []
     for pattern in patterns:
-        files = sorted(folder.glob(pattern))
-        if files:
-            return files[0]
-    return None
+        found.extend(folder.glob(pattern))
+    unique = sorted(set(found))
+    if len(unique) > 1:
+        raise ValueError(f"Mehrere passende Dateien in {folder}: {', '.join(p.name for p in unique)}. Bitte Dateipfad explizit angeben.")
+    return unique[0] if unique else None
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Klimawerte (kg CO2e/kg): AGRIBALYSE vs. ifeu 2020")
-    ap.add_argument("--agribalyse", type=Path, help="AGRIBALYSE-Datei (CSV oder Excel)")
-    ap.add_argument("--ifeu", type=Path, help="ifeu-Datei (PDF oder CSV/Excel)")
-    ap.add_argument("--out", type=Path, default=Path("output/vergleich.csv"), help="Ergebnis-CSV")
-    args = ap.parse_args(argv)
-
-    data = Path("data")
-    agb_path = args.agribalyse or _find_default(data, ("agribalyse*.csv", "agribalyse*.xlsx", "AGRIBALYSE*.xlsx"))
-    ifeu_path = args.ifeu or _find_default(data, ("ifeu*.pdf", "ifeu*.csv", "ifeu*.xlsx"))
-    for label, path in (("AGRIBALYSE", agb_path), ("ifeu", ifeu_path)):
-        if path is None or not Path(path).is_file():
-            print(f"FEHLER: {label}-Datei nicht gefunden ({path}). Pfad mit --{label.lower()} angeben "
-                  f"oder Datei in data/ ablegen.", file=sys.stderr)
-            return 2
+    parser = argparse.ArgumentParser(description="Klimawerte (kg CO2e/kg): AGRIBALYSE vs. ifeu 2020")
+    parser.add_argument("--agribalyse", type=Path, help="AGRIBALYSE-Datei (CSV/TSV/Excel)")
+    parser.add_argument("--ifeu", type=Path, help="ifeu-Datei (PDF/CSV/TSV/Excel)")
+    parser.add_argument("--out", type=Path, default=Path("output/vergleich.csv"), help="Ergebnis-CSV")
+    args = parser.parse_args(argv)
 
     try:
+        data_folder = Path("data")
+        agb_path = args.agribalyse or _find_default(data_folder, ("agribalyse*.csv", "agribalyse*.tsv", "agribalyse*.xlsx", "AGRIBALYSE*.xlsx"))
+        ifeu_path = args.ifeu or _find_default(data_folder, ("ifeu*.pdf", "ifeu*.csv", "ifeu*.tsv", "ifeu*.xlsx"))
+        for label, path in (("AGRIBALYSE", agb_path), ("ifeu", ifeu_path)):
+            if path is None or not Path(path).is_file():
+                print(f"FEHLER: {label}-Datei nicht gefunden ({path}). Bitte --{label.lower()} angeben oder Datei eindeutig in data/ ablegen.", file=sys.stderr)
+                return 2
+
         agb = load_agribalyse(agb_path)
         ifeu = load_ifeu(ifeu_path)
-    except (ValueError, OSError) as exc:
-        print(f"FEHLER beim Einlesen: {exc}", file=sys.stderr)
+        table, notes = build_table(agb, ifeu)
+        print(f"AGRIBALYSE: {len(agb)} Produkte aus {Path(agb_path).name}")
+        print(f"ifeu:       {len(ifeu)} Einträge aus {Path(ifeu_path).name}\n")
+        print(format_for_print(table))
+        print("\nHinweise:")
+        for note in notes:
+            print(f"  - {note}")
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        table.to_csv(args.out, index=False, sep=";", decimal=",", encoding="utf-8-sig", na_rep=NA_TEXT)
+        print(f"\nTabelle gespeichert: {args.out}")
+        incomplete = any("NICHT GEFUNDEN" in note or "Wert fehlt" in note for note in notes)
+        return 1 if incomplete else 0
+    except (ValueError, OSError, ImportError, pd.errors.ParserError, PermissionError) as exc:
+        print(f"FEHLER: {exc}", file=sys.stderr)
         return 2
-
-    table, notes = build_table(agb, ifeu)
-    print(f"AGRIBALYSE: {len(agb)} Produkte aus {Path(agb_path).name}")
-    print(f"ifeu:       {len(ifeu)} Einträge aus {Path(ifeu_path).name}\n")
-    print(format_for_print(table))
-    print("\nHinweise:")
-    for n in notes:
-        print(f"  - {n}")
-
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    # Semikolon + Dezimalkomma + BOM: lässt sich direkt in deutschem Excel öffnen
-    table.to_csv(args.out, index=False, sep=";", decimal=",", encoding="utf-8-sig")
-    print(f"\nTabelle gespeichert: {args.out}")
-
-    # Exit-Code 1, wenn ein erwarteter Eintrag fehlt (leere Zellen ohne Kandidaten zählen nicht)
-    incomplete = any("NICHT GEFUNDEN" in n or "Wert fehlt" in n for n in notes)
-    return 1 if incomplete else 0
 
 
 if __name__ == "__main__":

@@ -1,13 +1,7 @@
-"""Einlesen der beiden Datenquellen.
-
-* AGRIBALYSE (Datei "Détail par étape"): CSV oder Excel. Die Datei enthält
-  KEINE Gesamtspalte für den Klimawert, sondern sechs Lebenszyklusstufen.
-  Der Gesamtwert wird als Summe der sechs Stufen berechnet.
-* ifeu 2020: PDF (Tabellen 1-5, kg CO2-Äq. pro kg) oder eine selbst
-  erstellte CSV/Excel-Datei mit den Spalten Lebensmittel + Wert.
-"""
+"""Robustes Einlesen von AGRIBALYSE- und ifeu-Daten."""
 from __future__ import annotations
 
+import csv
 import re
 import unicodedata
 import warnings
@@ -15,13 +9,12 @@ from pathlib import Path
 
 import pandas as pd
 
-# --------------------------------------------------------------------------
-# Hilfsfunktionen
-# --------------------------------------------------------------------------
 
 def normalize(text: object) -> str:
-    """Name vergleichbar machen: klein, ohne Akzente, "œ"->"oe", ohne Anführungszeichen."""
-    s = str(text).lower().replace("œ", "oe").replace("æ", "ae")
+    """Normalisiert Produktnamen; fehlende Werte bleiben leer statt 'nan'."""
+    if pd.isna(text):
+        return ""
+    s = str(text).lower().replace("œ", "oe").replace("æ", "ae").replace("₂", "2")
     s = unicodedata.normalize("NFKD", s)
     s = "".join(ch for ch in s if not unicodedata.combining(ch))
     s = re.sub(r"[„“”\"]", "", s)
@@ -29,15 +22,28 @@ def normalize(text: object) -> str:
 
 
 def _read_csv(path: Path) -> pd.DataFrame:
-    """CSV lesen: UTF-8 (mit/ohne BOM); Trennzeichen ',' oder ';' automatisch."""
-    df = pd.read_csv(path, encoding="utf-8-sig", low_memory=False)
-    if df.shape[1] == 1:  # wahrscheinlich Semikolon-getrennt
-        df = pd.read_csv(path, encoding="utf-8-sig", sep=";", low_memory=False)
-    return df
+    """Liest CSV/TSV mit passendem Trennzeichen und Dezimalkomma."""
+    suffix = path.suffix.lower()
+    if suffix == ".tsv":
+        sep, decimal = "\t", "."
+    else:
+        # Für AGRIBALYSE-/deutsche Exportdateien ist ';' häufig.
+        # Die Kopfzeile reicht zur Trennzeichen-Erkennung.
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            sample = handle.read(8192)
+        try:
+            dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
+            sep = dialect.delimiter
+        except csv.Error:
+            sep = ","
+        decimal = "," if sep == ";" else "."
+    return pd.read_csv(
+        path, encoding="utf-8-sig", sep=sep, decimal=decimal,
+        low_memory=False, dtype={"Code AGB": "string", "Code CIQUAL": "string"}
+    )
 
 
 def _read_tables(path: Path) -> list[pd.DataFrame]:
-    """Datei je nach Endung als eine (CSV) oder mehrere (Excel-Blätter) Tabellen lesen."""
     suffix = path.suffix.lower()
     if suffix in {".csv", ".tsv", ".txt"}:
         return [_read_csv(path)]
@@ -46,101 +52,93 @@ def _read_tables(path: Path) -> list[pd.DataFrame]:
     raise ValueError(f"Nicht unterstütztes Dateiformat: {path.suffix} ({path})")
 
 
-# --------------------------------------------------------------------------
-# AGRIBALYSE
-# --------------------------------------------------------------------------
-
 STUFEN = ("Agriculture", "Transformation", "Emballage", "Transport",
           "Supermarché et distribution", "Consommation")
 
-# Spaltenname der Stufen; die Einheit steht ggf. in Klammern im Namen.
-# Die Unterindikatoren ("émissions biogéniques/fossiles/...") passen bewusst NICHT.
+
+def _canonical_column_name(value: object) -> str:
+    name = str(value).strip().replace("CO₂", "CO2").replace("₂", "2")
+    name = re.sub(r"\s+", " ", name)
+    return name
+
+
 _STUFE_RE = re.compile(
     r"^Changement climatique(?: \(kg CO2 eq/kg de produit\))? - (?P<stufe>"
-    + "|".join(re.escape(s) for s in STUFEN) + r")$"
+    + "|".join(re.escape(s) for s in STUFEN) + r")$",
+    re.IGNORECASE
 )
-_GESAMT_RE = re.compile(r"^Changement climatique(?: \(kg CO2 eq/kg de produit\))?$")
+_GESAMT_RE = re.compile(r"^Changement climatique(?: \(kg CO2 eq/kg de produit\))?$", re.IGNORECASE)
 
 
 def _agribalyse_columns(df: pd.DataFrame) -> dict[str, str] | None:
-    """Stufe -> Spaltenname, oder None, wenn nicht alle sechs Stufen vorhanden sind."""
     found = {}
     for col in df.columns:
-        m = _STUFE_RE.match(str(col).strip())
+        m = _STUFE_RE.match(_canonical_column_name(col))
         if m:
             found[m.group("stufe")] = col
     return found if len(found) == len(STUFEN) else None
 
 
+def _to_numeric(series: pd.Series) -> pd.Series:
+    """Konvertiert Zahlen mit Punkt oder Dezimalkomma ohne Tausender-Raten."""
+    if pd.api.types.is_numeric_dtype(series):
+        return pd.to_numeric(series, errors="coerce")
+    cleaned = series.astype("string").str.strip()
+    # Dezimalkomma wird nur ersetzt; Tausendertrennzeichen werden bewusst
+    # nicht erraten, damit z. B. '1.234,5' nicht still falsch interpretiert wird.
+    cleaned = cleaned.str.replace(",", ".", regex=False)
+    return pd.to_numeric(cleaned, errors="coerce")
+
+
 def load_agribalyse(path: str | Path) -> pd.DataFrame:
-    """AGRIBALYSE lesen und je Produkt den Klimawert in kg CO2e/kg berechnen.
-
-    Rückgabe-Spalten: agb_code, ciqual, name_fr, name_en, name_fr_norm,
-    name_en_norm, co2_gesamt, co2_ohne_konsum, dqr_global plus die sechs Stufen.
-    """
+    """Liest die sechs Klimastufen und berechnet Gesamt- sowie Kassenwert."""
     path = Path(path)
-    df = None
-    cols = None
-    for table in _read_tables(path):
-        cols = _agribalyse_columns(table)
-        if cols:
-            df = table
-            break
+    tables = _read_tables(path)
+    df = next((t for t in tables if _agribalyse_columns(t)), None)
     if df is None:
-        gefunden = [c for t in _read_tables(path) for c in t.columns
-                    if "limatique" in str(c)][:10]
+        found = [c for t in tables for c in t.columns if "limatique" in str(c).lower()][:10]
         raise ValueError(
-            "In der AGRIBALYSE-Datei wurden die sechs Klima-Stufenspalten "
-            "('Changement climatique - Agriculture', ... 'Consommation') nicht gefunden. "
-            f"Gefundene Klima-Spalten (Auszug): {gefunden}"
+            "Die sechs AGRIBALYSE-Klimastufen wurden nicht gefunden. "
+            f"Gefundene Klima-Spalten (Auszug): {found}"
         )
-
+    cols = _agribalyse_columns(df)
     for needed in ("Code AGB", "Nom du Produit en Français"):
         if needed not in df.columns:
             raise ValueError(f"Pflichtspalte '{needed}' fehlt in {path.name}.")
 
-    stufen = pd.DataFrame({s: pd.to_numeric(df[c], errors="coerce") for s, c in cols.items()})
+    stages = pd.DataFrame({stage: _to_numeric(df[col]) for stage, col in cols.items()})
+    if stages.isna().all(axis=None):
+        raise ValueError("Alle AGRIBALYSE-Klimawerte sind leer oder nicht numerisch.")
     out = pd.DataFrame({
-        # "Code CIQUAL" ist NICHT eindeutig (23 Codes doppelt) -> "Code AGB" als Schlüssel
-        "agb_code": df["Code AGB"].astype(str).str.strip(),
-        "ciqual": df["Code CIQUAL"].astype(str).str.strip() if "Code CIQUAL" in df else "",
-        "name_fr": df["Nom du Produit en Français"].astype(str),
-        "name_en": df["LCI Name"].astype(str) if "LCI Name" in df else "",
+        "agb_code": df["Code AGB"].astype("string").str.strip(),
+        "ciqual": df["Code CIQUAL"].astype("string").str.strip() if "Code CIQUAL" in df else "",
+        "name_fr": df["Nom du Produit en Français"].fillna("").astype(str),
+        "name_en": df["LCI Name"].fillna("").astype(str) if "LCI Name" in df else "",
     })
     out["name_fr_norm"] = out["name_fr"].map(normalize)
     out["name_en_norm"] = out["name_en"].map(normalize)
-    # min_count=6: fehlt eine Stufe, wird der Wert NaN (nicht 0!) -> nichts erfunden
-    out["co2_gesamt"] = stufen.sum(axis=1, min_count=len(STUFEN))
-    out["co2_ohne_konsum"] = stufen.drop(columns=["Consommation"]).sum(axis=1, min_count=5)
-    out["dqr_global"] = pd.to_numeric(df["DQR - Global"], errors="coerce") if "DQR - Global" in df else float("nan")
-    out = pd.concat([out, stufen.add_prefix("stufe_")], axis=1)
+    out["co2_gesamt"] = stages.sum(axis=1, min_count=len(STUFEN))
+    out["co2_ohne_konsum"] = stages.drop(columns=["Consommation"]).sum(axis=1, min_count=5)
+    out["dqr_global"] = _to_numeric(df["DQR - Global"]) if "DQR - Global" in df else float("nan")
+    out = pd.concat([out, stages.add_prefix("stufe_")], axis=1)
 
-    # Plausibilitätsprüfung: falls eine Gesamtspalte existiert, muss sie zur Summe passen
-    gesamt_col = next((c for c in df.columns if _GESAMT_RE.match(str(c).strip())), None)
-    if gesamt_col is not None:
-        diff = (pd.to_numeric(df[gesamt_col], errors="coerce") - out["co2_gesamt"]).abs()
+    total_col = next((c for c in df.columns if _GESAMT_RE.match(_canonical_column_name(c))), None)
+    if total_col is not None:
+        diff = (_to_numeric(df[total_col]) - out["co2_gesamt"]).abs()
         if (diff > 0.05).any():
-            warnings.warn(f"{int((diff > 0.05).sum())} Zeilen: Gesamtspalte weicht von der Stufensumme ab.")
+            warnings.warn(f"{int((diff > 0.05).sum())} Zeilen: Gesamtspalte weicht von der Summe der sechs Stufen ab.")
+    missing = int(out["co2_gesamt"].isna().sum())
+    if missing:
+        warnings.warn(f"{missing} AGRIBALYSE-Zeilen haben mindestens eine fehlende/ungültige Klimastufe.")
     return out
 
 
-# --------------------------------------------------------------------------
-# ifeu 2020
-# --------------------------------------------------------------------------
-
-# Zeile einer Ergebnistabelle: "46 Linsen, getrocknet 1,2"
 _ROW_RE = re.compile(r"^(?P<nr>\d{1,2})\s+(?P<name>[^\d%\s].*?)\s+(?P<wert>\d{1,2},\d)$")
-# Fußnotenziffer klebt am Wert: "19 Palmfett62,9" (Name "Palmfett", Fußnote 6, Wert 2,9)
 _GLUED_RE = re.compile(r"^(?P<nr>\d{1,2})\s+(?P<name>[^\d%\s].*?[^\W\d_])(?P<fn>\d)(?P<wert>\d,\d)$")
-# Beginn einer Zeile, deren Wert erst in einer der nächsten Zeilen steht
 _START_RE = re.compile(r"^(?P<nr>\d{1,2})\s+(?P<name>[^\d%\s].+)$")
 _VALUE_ONLY_RE = re.compile(r"^(?P<wert>\d{1,2},\d)$")
 _CAPTION_RE = re.compile(r"^Tabelle (?P<nr>\d):")
-# Fußnotenziffer direkt hinter Buchstabe oder ")": "Rinder-Hackfleisch4"
 _FOOTNOTE_RE = re.compile(r"(?<=[^\W\d_])\d$|(?<=\))\d$")
-
-# Nur Tabellen 1-5 enthalten kg CO2-Äq. pro kg Lebensmittel.
-# Tabelle 6 = pro Portion (Gerichte), Tabelle 7 = andere Fußabdrücke -> NICHT lesen.
 IFEU_KG_TABELLEN = {1, 2, 3, 4, 5}
 
 
@@ -149,102 +147,102 @@ def _clean_ifeu_name(name: str) -> str:
 
 
 def _caption_year(lines: list[str], i: int) -> int | None:
-    """Bezugsjahr aus der (mehrzeiligen) Tabellenüberschrift lesen.
-
-    Die Überschrift ist umbrochen und enthält eingestreute Tiefstellungs-Ziffern
-    ("CO2"), deshalb: ab dem Wort "jahr" die erste Jahreszahl 20xx nehmen.
-    """
-    seen_jahr = False
+    seen_year = False
     for line in lines[i:i + 7]:
         if "jahr" in line.lower():
-            seen_jahr = True
-        if seen_jahr:
-            m = re.search(r"\b(20\d{2})\b", line)
-            if m:
-                return int(m.group(1))
+            seen_year = True
+        if seen_year:
+            match = re.search(r"\b(20\d{2})\b", line)
+            if match:
+                return int(match.group(1))
     return None
 
 
 def _is_continuation(line: str) -> bool:
-    """Ist die Zeile der zweite Teil eines umbrochenen Namens (und keine neue Tabellenzeile)?"""
     if not line or _CAPTION_RE.match(line) or line.startswith(("Nr.", "CO")):
         return False
     return not _START_RE.match(line)
 
 
 def parse_ifeu_pages(pages: list[str]) -> pd.DataFrame:
-    """Zeilen der ifeu-Tabellen 1-5 aus dem Text der PDF-Seiten gewinnen.
-
-    Das PDF liefert umbrochene Namen als: Zeile 1 (Namensanfang), Zeile 2 (nur der
-    Wert), Zeile 3 (Namensende). Auch der Fall "Wert am Ende von Zeile 2" wird erkannt.
-    """
+    """Extrahiert Tabellen 1–5; unvollständige Einträge werden nicht still verworfen."""
     rows: list[tuple] = []
-    tabelle: int | None = None
-    jahr: int | None = None
+    table_no: int | None = None
+    year: int | None = None
+    pending: dict | None = None
 
-    def add(nr: int, name: str, wert: str, seite: int) -> None:
-        rows.append((nr, tabelle, jahr, _clean_ifeu_name(name),
-                     float(wert.replace(",", ".")), seite))
+    def add(number: int, name: str, value: str, page_no: int) -> None:
+        rows.append((number, table_no, year, _clean_ifeu_name(name),
+                     float(value.replace(",", ".")), page_no))
 
-    for seite, text in enumerate(pages, start=1):
-        lines = [ln.strip() for ln in (text or "").splitlines()]
-        pending: dict | None = None  # {"nr", "name", "wert"} - Zeile mit umbrochenem Namen
-        for i, line in enumerate(lines):
-            cap = _CAPTION_RE.match(line)
-            if cap:
-                tabelle, jahr, pending = int(cap.group("nr")), _caption_year(lines, i), None
+    for page_no, page_text in enumerate(pages, start=1):
+        lines = [line.strip() for line in (page_text or "").splitlines()]
+        for line_index, line in enumerate(lines):
+            caption = _CAPTION_RE.match(line)
+            if caption:
+                # Offenen Datensatz vor einer neuen Tabelle nicht verlieren.
+                if pending is not None:
+                    warnings.warn(f"Unvollständiger ifeu-Eintrag vor Tabelle {caption.group('nr')} verworfen.")
+                table_no = int(caption.group("nr"))
+                year = _caption_year(lines, line_index)
+                pending = None
                 continue
-            if tabelle not in IFEU_KG_TABELLEN:
+            if table_no not in IFEU_KG_TABELLEN:
                 continue
 
             if pending is not None:
-                if pending["wert"] is None and _VALUE_ONLY_RE.match(line):
-                    pending["wert"] = line            # Wert steht allein in der Folgezeile
+                if pending["value"] is None and _VALUE_ONLY_RE.match(line):
+                    pending["value"] = line
                     continue
                 if _is_continuation(line):
-                    if pending["wert"] is None:       # Wert am Ende der Fortsetzungszeile
-                        m = re.match(r"^(?P<rest>.+?)\s+(?P<wert>\d{1,2},\d)$", line)
-                        if m:
-                            add(pending["nr"], f"{pending['name']} {m.group('rest')}", m.group("wert"), seite)
+                    if pending["value"] is None:
+                        match = re.match(r"^(?P<rest>.+?)\s+(?P<value>\d{1,2},\d)$", line)
+                        if match:
+                            add(pending["nr"], f"{pending['name']} {match.group('rest')}", match.group("value"), page_no)
                             pending = None
                             continue
-                    else:                              # Wert schon bekannt: Zeile ergänzt den Namen
-                        add(pending["nr"], f"{pending['name']} {line}", pending["wert"], seite)
+                    else:
+                        add(pending["nr"], f"{pending['name']} {line}", pending["value"], page_no)
                         pending = None
                         continue
-                pending = None                         # keine Fortsetzung -> verwerfen
+                # Ein neuer nummerierter Eintrag beginnt: den alten nicht verschlucken.
+                warnings.warn(f"Unvollständiger ifeu-Eintrag '{pending['name']}' auf/ab Seite {page_no} verworfen.")
+                pending = None
 
-            m = _ROW_RE.match(line)
+            match = _ROW_RE.match(line)
             name = None
-            if not m:
-                g = _GLUED_RE.match(line)
-                if g:
-                    m, name = g, g.group("name")
-            if m:
-                add(int(m.group("nr")), name or m.group("name"), m.group("wert"), seite)
+            if not match:
+                glued = _GLUED_RE.match(line)
+                if glued:
+                    match, name = glued, glued.group("name")
+            if match:
+                add(int(match.group("nr")), name or match.group("name"), match.group("wert"), page_no)
                 continue
-            s = _START_RE.match(line)
-            if s:
-                pending = {"nr": int(s.group("nr")), "name": s.group("name"), "wert": None}
+            start = _START_RE.match(line)
+            if start:
+                pending = {"nr": int(start.group("nr")), "name": start.group("name"), "value": None}
 
-    df = pd.DataFrame(rows, columns=["nr", "tabelle", "bezugsjahr", "name", "kg_co2e_pro_kg", "seite"])
-    df["name_norm"] = df["name"].map(normalize)
-    return df
+    if pending is not None:
+        warnings.warn(f"Letzter unvollständiger ifeu-Eintrag '{pending['name']}' wurde nicht übernommen.")
+
+    result = pd.DataFrame(rows, columns=["nr", "tabelle", "bezugsjahr", "name", "kg_co2e_pro_kg", "seite"])
+    result["name_norm"] = result["name"].map(normalize)
+    return result
 
 
 def _load_ifeu_pdf(path: Path) -> pd.DataFrame:
-    import pdfplumber  # erst hier importieren: nur für PDF nötig
-
+    try:
+        import pdfplumber
+    except ImportError as exc:
+        raise ValueError("Für PDF-Dateien fehlt pdfplumber. Installation: pip install pdfplumber") from exc
     with pdfplumber.open(path) as pdf:
         pages = [page.extract_text() or "" for page in pdf.pages]
-    df = parse_ifeu_pages(pages)
-    if df.empty:
-        raise ValueError(f"In {path.name} wurden keine ifeu-Tabellenzeilen erkannt (Tabellen 1-5).")
-    # Die Studie nennt 188 bilanzierte Lebensmittel (Kapitel 3) -> Kontrolle
-    if len(df) != 188:
-        warnings.warn(f"ifeu-PDF: {len(df)} Zeilen erkannt, laut Studie sind es 188. "
-                      "Bitte Parser/PDF-Version prüfen.")
-    return df
+    result = parse_ifeu_pages(pages)
+    if result.empty:
+        raise ValueError(f"In {path.name} wurden keine ifeu-Tabellenzeilen erkannt (Tabellen 1–5).")
+    if len(result) != 188:
+        warnings.warn(f"ifeu-PDF: {len(result)} Zeilen erkannt; erwartet werden laut Projektdokumentation 188. PDF/Parser manuell prüfen.")
+    return result
 
 
 _NAME_ALIASES = ("Lebensmittel", "Produkt", "Name", "name")
@@ -252,31 +250,29 @@ _VALUE_ALIASES = ("kg_CO2e_pro_kg", "kg CO2-Äq. / kg Lebensmittel", "Wert", "va
 
 
 def _load_ifeu_table(path: Path) -> pd.DataFrame:
-    """Selbst erstellte CSV/Excel-Datei mit den Spalten Lebensmittel + Wert (kg CO2e/kg)."""
     for table in _read_tables(path):
         name_col = next((c for c in table.columns if c in _NAME_ALIASES), None)
-        val_col = next((c for c in table.columns if c in _VALUE_ALIASES), None)
-        if name_col and val_col:
-            values = table[val_col]
-            if values.dtype == object:  # deutsches Dezimalkomma
-                values = values.astype(str).str.replace(",", ".", regex=False)
-            df = pd.DataFrame({
+        value_col = next((c for c in table.columns if c in _VALUE_ALIASES), None)
+        if name_col is not None and value_col is not None:
+            values = _to_numeric(table[value_col])
+            result = pd.DataFrame({
                 "nr": range(1, len(table) + 1),
                 "tabelle": pd.NA,
                 "bezugsjahr": pd.NA,
-                "name": table[name_col].astype(str),
-                "kg_co2e_pro_kg": pd.to_numeric(values, errors="coerce"),
+                "name": table[name_col].fillna("").astype(str),
+                "kg_co2e_pro_kg": values,
                 "seite": pd.NA,
             })
-            df["name_norm"] = df["name"].map(normalize)
-            return df
-    raise ValueError(
-        f"{path.name}: erwartet Spalten {_NAME_ALIASES} und {_VALUE_ALIASES} (kg CO2e pro kg)."
-    )
+            result["name_norm"] = result["name"].map(normalize)
+            if result["kg_co2e_pro_kg"].isna().all():
+                raise ValueError(f"{path.name}: Wertespalte enthält keine gültigen Zahlen.")
+            if result["kg_co2e_pro_kg"].isna().any():
+                warnings.warn(f"{path.name}: {int(result['kg_co2e_pro_kg'].isna().sum())} Werte sind leer/ungültig.")
+            return result
+    raise ValueError(f"{path.name}: erwartet Spalten {_NAME_ALIASES} und {_VALUE_ALIASES} (kg CO2e pro kg).")
 
 
 def load_ifeu(path: str | Path) -> pd.DataFrame:
-    """ifeu-Werte lesen (PDF oder CSV/Excel). Spalte kg_co2e_pro_kg = kg CO2-Äq. pro kg."""
     path = Path(path)
     if path.suffix.lower() == ".pdf":
         return _load_ifeu_pdf(path)
